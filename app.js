@@ -6,7 +6,7 @@ const view = document.getElementById("view");
    (risultati di piloti e team senza giocatori) per chi non e' in nessuna lega.
    S.leghe = le mie leghe (le_mie_leghe), S.io = il mio account (chi_sono). */
 const S = { league: null, standings: null, season: null, config: null, rounds: {}, chart: null, timer: null,
-  base: "data/", leghe: null, io: null, profili: null, nomeId: null };
+  base: "data/", leghe: null, io: null, profili: null, nomeId: null, riepilogo: null };
 
 /* ------------------------------------------------------------------ util */
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -55,6 +55,7 @@ async function caricaDati() {
   [S.league, S.standings, S.season] = dati;
   S.base = base;
   S.rounds = {};
+  S.riepilogo = null;
   if (L) {
     // chi e' entrato dopo l'ultimo aggiornamento compare subito
     const ids = new Set(S.league.giocatori.map((g) => g.id));
@@ -327,17 +328,21 @@ function standingsRows(limit) {
 /* ================================================================ HOME */
 async function viewHome() {
   setTab("home");
+  if (stagioneFinita()) return viewStagione(true);      // fine campionato: podio e riepilogo
   const { current, lineup } = nextRaces();
   const last = S.league.ultimo_round;
+  const pv = S.league.provvisorio;
   let hero = "";
-  const c = current || lineup;
+  // GP del box: quello in corso, o il prossimo; passati 2 giorni dalla gara senza
+  // risultati completi resta quello dei provvisori (altrimenti spariscono)
+  const c = current || lineup || (pv && S.league.calendario.find((r) => r.round === pv.round)) || null;
   if (c) {
     const aperta = lineup && lineup.round === c.round;
     const auto = formazioneAuto(legaCorrente());   // formula A: niente da inviare
     const bandiera = heroFlag(c.paese);
     hero = `
     <section class="hero${bandiera ? " flag" : ""}">${bandiera}
-      <div class="hero-top"><span>Round ${c.round} / 22</span><span>${fDate(dayDate(c.data), { weekday: "short", day: "numeric", month: "long" })}</span></div>
+      <div class="hero-top"><span>Round ${c.round} / ${S.league.calendario.length}</span><span>${fDate(dayDate(c.data), { weekday: "short", day: "numeric", month: "long" })}</span></div>
       <h2>GP ${esc(c.gp)}</h2>
       <div class="circuit">${esc(c.circuito)} · ${esc(c.paese)}${c.sprint ? " · con Sprint" : ""}</div>
       <div class="hero-row">
@@ -350,13 +355,15 @@ async function viewHome() {
       </div>
     </section>`;
   } else {
-    hero = `<section class="hero"><div class="hero-top">Stagione 2026</div><h2>Stagione conclusa</h2>
-            <div class="circuit">Grazie a tutti, ci vediamo all'asta!</div></section>`;
+    // tutte le deadline passate ma l'ultimo GP non ancora importato
+    const manca = S.league.calendario.find((r) => !r.importato);
+    hero = `<section class="hero"><div class="hero-top">Stagione ${esc(S.league.stagione)}</div>
+            <h2>${manca ? "Ultimi risultati in arrivo" : "Stagione conclusa"}</h2>
+            <div class="circuit">${manca ? `Manca il GP ${esc(manca.gp)}, poi la classifica finale` : "Grazie a tutti, ci vediamo all'asta!"}</div></section>`;
   }
 
   // risultati provvisori del weekend in corso (importato solo fino alla Sprint)
   let provv = "";
-  const pv = S.league.provvisorio;
   if (pv && c && pv.round === c.round) {
     try {
       const P = await getJSON(S.base + "provvisorio.json");
@@ -428,6 +435,280 @@ async function viewHome() {
   if (c && lineup && lineup.round === c.round) startCountdown("cd", lineup.deadline);
   contaSegnalazioni();
   notifUI();
+}
+
+/* ======================================================= FINE STAGIONE */
+/* A stagione finita (tutti i GP importati, nessun provvisorio) la Home diventa il
+   riepilogo: podio col campione che alza la coppa, la tua stagione, classifica
+   finale, premi, posizioni GP per GP, numeri, piloti e team. La stessa pagina e'
+   sempre raggiungibile da #/stagione ("La stagione finora"). Premi e numeri li
+   calcola riepilogo.py (riepilogo.json): qui si mostrano soltanto. */
+const stagioneFinita = () => {
+  const cal = S.league?.calendario || [];
+  return cal.length > 0 && cal.every((c) => c.importato) && !S.league.provvisorio;
+};
+async function caricaRiepilogo() {
+  // file mancante (export vecchio, lega appena creata): resta podio + classifica
+  if (!S.riepilogo) S.riepilogo = await getJSON(S.base + "riepilogo.json").catch(() => ({}));
+  return S.riepilogo;
+}
+const gpNome = (n) => S.league.calendario.find((c) => c.round === n)?.gp || "";
+
+// coriandoli: posizioni "casuali" ma fisse (stesso disegno a ogni apertura)
+function coriandoliHTML(colori) {
+  const caso = (i, k) => { const x = Math.sin((i + 1) * 12.9898 + k * 78.233) * 43758.5453; return x - Math.floor(x); };
+  return `<div class="coriandoli" aria-hidden="true">${Array.from({ length: 28 }, (_, i) =>
+    `<i style="--x:${(caso(i, 1) * 100).toFixed(1)}%;--dx:${((caso(i, 2) - .5) * 70).toFixed(0)}px;` +
+    `--d:${(-caso(i, 3) * 7).toFixed(2)}s;--t:${(4.5 + caso(i, 4) * 3).toFixed(2)}s;` +
+    `--r:${(360 + caso(i, 5) * 540).toFixed(0)}deg;--w:${(6 + caso(i, 6) * 4).toFixed(1)}px;--c:${colori[i % colori.length]}"></i>`).join("")}</div>`;
+}
+
+/* Il campione sul gradino piu' alto: la testa e' la foto profilo (o l'iniziale),
+   il corpo ha il suo colore e alza la coppa sopra la testa, in loop. Braccia e
+   coppa si muovono con SMIL negli stessi tempi (le mani restano sui manici).
+   Con "riduci movimento" niente animazione: resta la posa con la coppa alzata. */
+function ominoSVG({ colore, foto, iniziale }) {
+  const fermo = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const dy = [84, 0, -9, 0, -9, 0, 0, 84, 84];          // coppa: al petto -> su -> due spinte -> giu'
+  const tempi = `dur="3.6s" repeatCount="indefinite" keyTimes="0;.2;.3;.4;.5;.6;.75;.9;1"`;
+  const curva = `calcMode="spline" keySplines="${Array(dy.length - 1).fill(".45 0 .25 1").join(";")}"`;
+  const braccio = (spalla, gomito, mano) => (d) => `M${spalla} 86 Q${gomito} ${(104 + d) / 2} ${mano} ${18 + d}`;
+  const sx = braccio(40, 20, 42), dx = braccio(80, 100, 78);
+  const inizio = fermo ? 0 : dy[0];
+  const anima = (f) => fermo ? "" : `<animate attributeName="d" ${tempi} ${curva} values="${dy.map(f).join(";")}"/>`;
+  const testa = foto
+    ? `<clipPath id="fc-testa"><circle cx="60" cy="61" r="18"/></clipPath>
+       <image href="${esc(foto)}" x="42" y="43" width="36" height="36" clip-path="url(#fc-testa)" preserveAspectRatio="xMidYMid slice"/>`
+    : `<circle cx="60" cy="61" r="18" fill="${colore}"/><text x="60" y="67.5" text-anchor="middle" class="omino-ini">${esc(iniziale)}</text>`;
+  const stella = (x, y, s) => `<path class="omino-luce" transform="translate(${x} ${y}) scale(${s})"
+      d="M0 -6 L1.4 -1.4 L6 0 L1.4 1.4 L0 6 L-1.4 1.4 L-6 0 L-1.4 -1.4 Z">${fermo ? ""
+      : `<animate attributeName="opacity" ${tempi} values="0;.2;1;.4;1;.4;0;0;0"/>`}</path>`;
+  return `<svg class="omino" viewBox="0 -16 120 166" aria-hidden="true">
+    <defs><linearGradient id="fc-oro" x1="0" x2="1">
+      <stop offset="0" stop-color="#b8860b"/><stop offset=".45" stop-color="#ffe066"/><stop offset="1" stop-color="#c99a06"/>
+    </linearGradient></defs>
+    <rect class="omino-gamba" x="44" y="124" width="13" height="26" rx="5"/>
+    <rect class="omino-gamba" x="63" y="124" width="13" height="26" rx="5"/>
+    <path d="M42 80 Q60 73 78 80 L83 130 Q60 136 37 130 Z" fill="${colore}"/>
+    <path d="M45 79 Q60 74 75 79" stroke="rgba(255,255,255,.6)" stroke-width="3" fill="none"/>
+    <path class="omino-braccio" stroke="${colore}" d="${sx(inizio)}">${anima(sx)}</path>
+    <path class="omino-braccio" stroke="${colore}" d="${dx(inizio)}">${anima(dx)}</path>
+    ${testa}<circle cx="60" cy="61" r="18" fill="none" stroke="#fff" stroke-width="2.5"/>
+    <g transform="translate(0 ${inizio})">${fermo ? ""
+      : `<animateTransform attributeName="transform" type="translate" ${tempi} ${curva} values="${dy.map((d) => "0 " + d).join(";")}"/>`}
+      <path d="M46 10 Q37 10 38 17 Q39 23 48 22 M74 10 Q83 10 82 17 Q81 23 72 22" stroke="#e0b21a" stroke-width="3" fill="none"/>
+      <path d="M46 6 H74 Q75 24 60 28 Q45 24 46 6 Z" fill="url(#fc-oro)"/>
+      <rect x="44" y="3" width="32" height="4" rx="2" fill="#ffe680"/>
+      <path d="M51 9 Q51 19 56 24" stroke="rgba(255,255,255,.75)" stroke-width="2" fill="none"/>
+      <rect x="57" y="27" width="6" height="7" fill="#c99a06"/>
+      <rect x="50" y="33" width="20" height="6" rx="1.5" fill="#8a5a00"/>
+      <circle class="omino-guanto" cx="42" cy="18" r="5"/><circle class="omino-guanto" cx="78" cy="18" r="5"/>
+      ${stella(32, 2, 1)}${stella(89, 8, .8)}${stella(60, -9, .65)}
+    </g>
+  </svg>`;
+}
+
+// podio 2-1-3: x = {nome, tot, av (HTML), fig (dati dell'omino)}
+function podioHTML(tre) {
+  const gradino = (k) => {
+    const x = tre[k - 1];
+    if (!x) return `<div class="step s${k}"></div>`;
+    return `<div class="step s${k}">
+      ${k === 1 ? `<div class="campione-box"><div class="raggi"></div>${ominoSVG(x.fig)}</div>` : `<div class="podio-av">${x.av}</div>`}
+      <div class="who">${esc(x.nome)}</div>
+      <div class="val num">${fmt(x.tot)} pt</div>
+      <div class="block">${k}</div></div>`;
+  };
+  return `<div class="podium">${gradino(2)}${gradino(1)}${gradino(3)}</div>`;
+}
+
+// andamento della posizione in classifica (1 = in testa) per la card personale
+function sparkPos(pos, n) {
+  const w = 96, h = 34, pad = 4;
+  const x = (i) => pos.length === 1 ? w / 2 : pad + (i * (w - 2 * pad)) / (pos.length - 1);
+  const y = (p) => pad + ((p - 1) * (h - 2 * pad)) / Math.max(1, n - 1);
+  const d = pos.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p).toFixed(1)}`).join(" ");
+  const u = pos.length - 1;
+  return `<svg class="spark-pos" viewBox="0 0 ${w} ${h}" aria-label="posizione GP per GP">
+    <path d="M${pad},${pad} H${w - pad}" stroke="var(--line)" stroke-dasharray="2 3" stroke-width="1"/>
+    <path d="${d}" stroke="var(--accent)" stroke-width="2.2"/>
+    <circle cx="${x(u)}" cy="${y(pos[u])}" r="3" fill="var(--accent)" stroke="none"/></svg>`;
+}
+
+function tuaStagioneHTML(G, io) {
+  const s = G?.personali?.[io];
+  const r = S.standings.tabella.find((x) => x.nome === io);
+  if (!s || !r) return "";
+  const n = S.standings.tabella.length;
+  const cella = (tit, val, sotto) => `<div class="stat"><small>${tit}</small><b class="num">${val}</b>
+    <span>${sotto ? esc(sotto) : "&nbsp;"}</span></div>`;
+  const gp = (x) => x ? `R${x.round} ${gpNome(x.round)}` : "";
+  const premi = (G.premi || []).filter((p) => p.nomi.includes(io));
+  const riserva = !formazioneAuto(legaCorrente());
+  return `
+    <div class="section-title"><span>La tua stagione</span></div>
+    <div class="card pad tua">
+      <div class="tua-head">${avatarHTML(io)}
+        <div class="grow"><div class="name">${esc(nick(io))}</div>
+          <div class="meta">${r.pos}º su ${n} · ${fmt(r.tot)} pt${r.distacco ? ` · −${fmt(r.distacco)} dal 1º` : ""}</div></div>
+        ${s.posizioni.length > 1 ? sparkPos(s.posizioni, n) : ""}
+      </div>
+      <div class="stats">
+        ${cella("GP vinti", s.vittorie, `su ${s.gp} GP`)}
+        ${cella("Podi", s.podi, "di giornata")}
+        ${cella("GP in testa", s.gp_in_testa, "alla generale")}
+        ${cella("Miglior GP", s.migliore ? fmt(s.migliore.pt) : "–", gp(s.migliore))}
+        ${cella("Peggior GP", s.peggiore ? fmt(s.peggiore.pt) : "–", gp(s.peggiore))}
+        ${cella("Media", s.media != null ? fmt(s.media) : "–", "pt a GP")}
+        ${cella("Miglior posizione", s.pos_migliore ? s.pos_migliore + "º" : "–", s.pos_peggiore ? `peggiore ${s.pos_peggiore}º` : "")}
+        ${cella("Dal team", fmt(s.team_pt), "pt")}
+        ${riserva ? cella("Dalle riserve", fmt(s.riserva_pt), "pt") : cella("Ultimo di giornata", s.ultimi, "volte")}
+      </div>
+      ${s.mvp ? `<div class="note-line">🏍️ Il tuo MVP: <b>${esc(s.mvp.nome)}</b> · ${fmt(s.mvp.pt)} pt in ${s.mvp.gp} GP</div>` : ""}
+      ${riserva && s.rimpianti ? `<div class="note-line">🛋️ Punti lasciati in panchina: <b>${fmt(s.rimpianti)}</b></div>` : ""}
+      ${premi.length ? `<div class="tua-premi">${premi.map((p) => `<span class="chip accent">${p.icona} ${esc(p.titolo)}</span>`).join("")}</div>` : ""}
+    </div>`;
+}
+
+// card dei premi (giocatori) e dei record (piloti): icona, chi, valore, dettaglio
+function premiHTML(lista, io, giocatori) {
+  return `<div class="premi">${lista.map((p) => {
+    const val = p.testo || `${fmt(p.valore)}${p.unita ? " " + p.unita : ""}`;
+    const facce = giocatori ? p.nomi.slice(0, 3).map((n) => avatarHTML(n)).join("") : "";
+    // piloti a pari merito: nomi abbreviati (M. Marquez, M. Bezzecchi)
+    const chi = p.nomi.map((n) => giocatori ? nick(n) : p.nomi.length > 1 ? abbr(n) : n).join(", ");
+    return `<div class="premio${io && p.nomi.includes(io) ? " mio" : ""}">
+      <div class="premio-top"><span class="premio-ico">${p.icona}</span><small>${esc(p.titolo)}</small></div>
+      <div class="premio-chi">${facce}<span>${esc(chi)}</span></div>
+      <b class="num">${esc(val)}</b>
+      ${p.dettaglio ? `<span class="premio-det">${esc(p.dettaglio)}</span>` : ""}
+      ${p.desc ? `<p class="premio-desc">${esc(p.desc)}</p>` : ""}
+    </div>`;
+  }).join("")}</div>`;
+}
+
+const numeriHTML = (lista) => `<div class="stats">${lista.map((x) => `<div class="stat"><small>${esc(x.titolo)}</small>
+    <b class="num">${fmt(x.valore)}${x.unita ? `<em>${esc(x.unita)}</em>` : ""}</b>
+    <span>${esc((x.nomi || []).map(nick).join(", ")) || "&nbsp;"}</span>
+    ${x.dettaglio ? `<span class="small det">${esc(x.dettaglio)}</span>` : ""}</div>`).join("")}</div>`;
+
+function pilotiTeamHTML(R) {
+  if (!S.standings.giocati.length) return "";
+  const riga = (serie) => {
+    const rk = rankOf(serie.map((s) => s.tot));
+    return `<div class="card"><div class="list">${serie.slice(0, 3).map((s, i) => s.riga(rk[i])).join("")}</div></div>`;
+  };
+  const rec = R.piloti?.record || [];
+  return `
+    <div class="section-title"><span>Piloti · fanta-punti</span><a href="#/classifica/piloti">Classifica →</a></div>
+    ${riga(serieClassifica("piloti"))}
+    <div class="section-title"><span>Team</span><a href="#/classifica/team">Classifica →</a></div>
+    ${riga(serieClassifica("team"))}
+    ${rec.length ? `<div class="section-title"><span>Record dei piloti</span></div>${premiHTML(rec, null, false)}` : ""}`;
+}
+
+function graficoPosizioni(io) {
+  const st = S.standings, el = document.getElementById("chart-pos");
+  if (!el || typeof Chart === "undefined") return;
+  const css = getComputedStyle(document.documentElement);
+  const muted = css.getPropertyValue("--muted").trim(), line = css.getPropertyValue("--line").trim();
+  const font = { family: "Titillium Web" };
+  const n = st.giocatori.length;
+  if (S.chart) S.chart.destroy();
+  S.chart = new Chart(el, {
+    type: "line",
+    data: {
+      labels: st.storico.map((s) => "R" + s.round + " " + gpNome(s.round).slice(0, 3)),
+      datasets: st.giocatori.map((g, i) => ({
+        label: nick(g.nome), data: st.storico.map((s) => s.posizioni[i]),
+        borderColor: playerColor(g.nome), backgroundColor: playerColor(g.nome),
+        borderWidth: g.nome === io ? 5 : 2.5, tension: .35,
+        pointRadius: st.storico.length > 12 ? 0 : 3, pointHoverRadius: 5 })),
+    },
+    options: {
+      maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { position: "bottom", labels: { color: muted, usePointStyle: true, pointStyle: "circle", boxWidth: 8, boxHeight: 8,
+                  font: { ...font, size: 13, weight: 600 } } },
+        tooltip: { itemSort: (a, b) => a.parsed.y - b.parsed.y, callbacks: { label: (c) => ` ${c.parsed.y}º ${c.dataset.label}` } },
+      },
+      scales: {
+        x: { grid: { display: false }, ticks: { color: muted, font } },
+        y: { reverse: true, min: 1, max: Math.max(2, n), grid: { color: line }, border: { display: false },
+             ticks: { stepSize: 1, precision: 0, color: muted, font, callback: (v) => v + "º" } },
+      },
+    },
+  });
+}
+
+async function viewStagione(home) {
+  if (!home) setTab("classifica");
+  const R = await caricaRiepilogo();
+  const L = legaCorrente(), io = me(), st = S.standings;
+  const fin = stagioneFinita(), anno = S.league.stagione || "";
+  const totGP = S.league.calendario.length;
+  const giocati = L ? (st.giocati_lega || st.giocati) : st.giocati;
+  const conGiocatori = !!(L && st.tabella.length && giocati.length);
+  const G = conGiocatori ? R.giocatori : null;
+  const titolo = home ? "" : `<h1 class="page-title">${fin ? `La stagione ${anno}` : "La stagione finora"}</h1>
+    <p class="page-sub">${fin ? `${totGP} GP · classifica finale` : `${st.giocati.length} GP disputati su ${totGP} · classifica non ancora definitiva`}</p>`;
+  if (!st.giocati.length) {
+    view.innerHTML = `${legaBar()}${titolo}<div class="card"><div class="empty">La stagione non è ancora iniziata</div></div>`;
+    return;
+  }
+
+  // podio: giocatori della lega, oppure piloti (fanta-punti) per chi non e' in una lega
+  let tre, nomeTop, sotto, colori;
+  if (conGiocatori) {
+    const righe = st.tabella, c = G?.campione;
+    tre = righe.slice(0, 3).map((r) => ({ nome: nick(r.nome), tot: r.tot, av: avatarHTML(r.nome),
+      fig: { colore: playerColor(r.nome), foto: profiloDi(r.nome)?.foto, iniziale: nick(r.nome)[0] } }));
+    nomeTop = righe.filter((r) => r.pos === 1).map((r) => nick(r.nome)).join(" e ");
+    sotto = [`${fmt(righe[0].tot)} pt`, c?.margine ? `+${fmt(c.margine)} sul 2º` : "",
+      c?.in_testa_da ? (c.sempre ? "in testa dal primo GP" : `in testa da R${c.in_testa_da} ${gpNome(c.in_testa_da)}`) : ""];
+    colori = [playerColor(righe[0].nome)];
+  } else {
+    const p = S.season.piloti.slice(0, 3);
+    tre = p.map((x) => {
+      const info = riderInfo(x.nome);
+      return { nome: abbr(x.nome), tot: x.tot,
+        av: `<div class="avatar" style="background:${teamColor(info.team)}">${esc(info.numero ?? x.nome[0])}</div>`,
+        fig: { colore: teamColor(info.team), iniziale: String(info.numero ?? x.nome[0]) } };
+    });
+    nomeTop = p[0]?.nome || "";
+    sotto = [`${fmt(p[0]?.tot)} fanta-punti`, riderInfo(p[0]?.nome).team || ""];
+    colori = [teamColor(riderInfo(p[0]?.nome).team)];
+  }
+  colori = colori.concat(["#ffd84d", "#ffffff", "#c3cad6", "#f2c230", "#7dd3fc", "#fb7185"]);
+  const etichetta = conGiocatori ? (fin ? `🏆 Campione ${anno}` : `In testa dopo ${giocati.length} GP`)
+                                 : (fin ? `Re dei fanta-punti ${anno}` : `Piloti · dopo ${st.giocati.length} GP`);
+  const hero = `
+    <section class="hero finale">
+      ${coriandoliHTML(colori)}
+      <div class="hero-top"><span>${etichetta}</span><span>${fin ? "Classifica finale" : `su ${totGP}`}</span></div>
+      <h2>${esc(nomeTop)}</h2>
+      <div class="circuit">${esc(sotto.filter(Boolean).join(" · "))}</div>
+      ${podioHTML(tre)}
+    </section>`;
+
+  view.innerHTML = `
+    ${legaBar()}${titolo}
+    ${hero}
+    ${conGiocatori ? tuaStagioneHTML(G, io) : ""}
+    ${conGiocatori ? `<div class="section-title"><span>${fin ? "Classifica finale" : "Classifica"}</span><a href="#/classifica">Dettagli →</a></div>
+      <div class="card">${standingsRows()}</div>` : ""}
+    ${L ? "" : invitoLega()}
+    ${G?.premi?.length ? `<div class="section-title"><span>Premi della stagione</span></div>${premiHTML(G.premi, io, true)}` : ""}
+    ${conGiocatori && (st.storico || []).length > 1 ? `<div class="section-title"><span>Posizioni GP per GP</span></div>
+      <div class="card"><div class="chart-box tall"><canvas id="chart-pos"></canvas></div></div>` : ""}
+    ${G?.numeri?.length ? `<div class="section-title"><span>Numeri della stagione</span></div>${numeriHTML(G.numeri)}` : ""}
+    ${pilotiTeamHTML(R)}
+    ${home ? `${segnalaCard()}<div id="notif"></div>` : ""}
+    ${fin ? `<p class="foot finale-grazie">Grazie a tutti, ci vediamo all'asta ${anno ? anno + 1 : ""}! 🏁</p>` : ""}
+    <p class="foot">Dati aggiornati al ${esc(fDateTime(new Date(S.league.aggiornato)))}</p>
+    ${home ? `<p class="foot" id="notif-foot"></p>` : ""}`;
+  graficoPosizioni(io);
+  if (home) { contaSegnalazioni(); notifUI(); }
 }
 
 /* ------------------------------------------------------------- notifiche */
@@ -632,11 +913,11 @@ function viewClassifica(tabArg) {
   view.innerHTML = `
     ${legaBar()}
     <h1 class="page-title">Classifica</h1>
-    <p class="page-sub">${giocati.length} GP disputati su 22${tab === "giocatori" ? "" : " · punti fanta"}</p>
+    <p class="page-sub">${giocati.length} GP disputati su ${S.league.calendario.length}${tab === "giocatori" ? "" : " · punti fanta"}</p>
     <div class="seg">${tabs.map((t) => `<button class="${t === tab ? "on" : ""}" onclick="location.hash='#/classifica/${t}'">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>
     <div class="card">${classifica}</div>
     ${giocati.length ? `
-    <div class="section-title"><span>Record</span></div>
+    <div class="section-title"><span>Record</span><a href="#/stagione">Premi e riepilogo →</a></div>
     ${recordHTML(serie, giocati)}
     <div class="section-title"><span>Andamento</span></div>
     <div class="seg" id="chart-mode"><button class="on" data-m="cum">Totale</button><button data-m="gp">Per GP</button></div>
@@ -1616,7 +1897,7 @@ function viewCalendario() {
   const oggi = new Date();
   view.innerHTML = `
     <h1 class="page-title">Calendario</h1>
-    <p class="page-sub">22 GP · deadline formazioni il giovedì alle ${esc(fDateTime(new Date(S.league.calendario[0].deadline)).split(" ").pop())}</p>
+    <p class="page-sub">${S.league.calendario.length} GP · deadline formazioni il giovedì alle ${esc(fDateTime(new Date(S.league.calendario[0].deadline)).split(" ").pop())}</p>
     <div class="card"><div class="list">${S.league.calendario.map((c) => {
       const cls = c.importato ? "done" : current && c.round === current.round ? "next" : dayDate(c.data) < oggi ? "past" : "";
       const tag = c.importato ? `<span class="chip ok">Risultati</span>`
@@ -1997,6 +2278,7 @@ async function route() {
   try {
     switch (page) {
       case "classifica": viewClassifica(a); break;
+      case "stagione": await viewStagione(false); break;
       case "gp": await viewGP(a, b); break;
       case "squadre": viewSquadre(a); break;
       case "formazione": await viewFormazione(); break;
@@ -2027,7 +2309,8 @@ document.getElementById("theme-btn").addEventListener("click", () => {
   const t = dark ? "light" : "dark";
   lsSet("fm_theme", t);
   applyTheme(t);
-  if (location.hash.startsWith("#/classifica")) route();
+  // pagine con grafico (i colori del grafico vengono dal tema)
+  if (/^#\/(classifica|stagione)/.test(location.hash) || (stagioneFinita() && /^(#\/?)?$/.test(location.hash))) route();
 });
 
 /* ---------------------------------------------------------------- avvio */
